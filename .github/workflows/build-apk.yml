@@ -31,8 +31,6 @@ jobs:
         with:
           fetch-depth: 1
 
-      # Expand any .zip (handles spaces in names like "file (1).zip") and dig
-      # until settings.gradle[.kts] + app module is found.
       - name: Expand any .zip and locate project root
         id: project
         shell: bash
@@ -50,7 +48,6 @@ jobs:
             return 0
           }
 
-          # Find project under a directory (no zip expand here)
           find_project() {
             local base="$1"
             local found
@@ -67,11 +64,9 @@ jobs:
             return 1
           }
 
-          # Expand every zip under WORK into OUT_DIR with a safe name
           expand_zips() {
             local base="$1"
             local z dest i=0
-            # -print0 / read -d '' handles spaces and (1) in filenames
             while IFS= read -r -d '' z; do
               i=$((i + 1))
               dest="$OUT_DIR/zip_$i"
@@ -83,20 +78,17 @@ jobs:
           }
 
           ROOT=""
-          # 1) Already a project at checkout root?
           if is_project_root "$WORK"; then
             ROOT="$WORK"
           else
             ROOT="$(find_project "$WORK" || true)"
           fi
 
-          # 2) Expand zips and search again
           if [ -z "${ROOT:-}" ]; then
             expand_zips "$WORK"
             ROOT="$(find_project "$OUT_DIR" || true)"
           fi
 
-          # 3) Nested zips inside extracts (one more pass)
           if [ -z "${ROOT:-}" ]; then
             expand_zips "$OUT_DIR"
             ROOT="$(find_project "$OUT_DIR" || true)"
@@ -104,17 +96,13 @@ jobs:
 
           if [ -z "${ROOT:-}" ]; then
             echo "::error::Could not find Android project (settings.gradle[.kts] + app module)"
-            echo "Workspace listing:"
             find "$WORK" -maxdepth 3 \( -type d -o -name '*.zip' -o -name 'settings.gradle*' \) 2>/dev/null | head -80 || true
             exit 1
           fi
 
           ROOT="$(cd "$ROOT" && pwd)"
           echo "PROJECT_ROOT=$ROOT"
-          # GITHUB_OUTPUT values must be single-line; path has no newlines after cd/pwd
-          {
-            echo "root=$ROOT"
-          } >> "$GITHUB_OUTPUT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
 
           if [ -f "$ROOT/gradlew" ]; then
             chmod +x "$ROOT/gradlew"
@@ -126,15 +114,75 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Accept licenses & install platform 34
+      # Do NOT use android-actions/setup-android — it installs the removed "tools"
+      # package and fails. Install SDK packages with sdkmanager directly.
+      - name: Setup Android SDK (cmdline-tools only)
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          SDK_ROOT="${ANDROID_HOME:-$HOME/android-sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          # Prefer runner-preinstalled cmdline-tools if present
+          if [ -x /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager ]; then
+            SDK_ROOT=/usr/local/lib/android/sdk
+          elif [ -x /usr/local/lib/android/sdk/cmdline-tools/16.0/bin/sdkmanager ]; then
+            SDK_ROOT=/usr/local/lib/android/sdk
+          else
+            # Download commandlinetools if missing
+            cd /tmp
+            curl -fsSL -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q cmdtools.zip -d "$SDK_ROOT/cmdline-tools"
+            # Google zip extracts as cmdline-tools/bin — normalize to cmdline-tools/latest
+            if [ -d "$SDK_ROOT/cmdline-tools/cmdline-tools" ]; then
+              mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            elif [ -d "$SDK_ROOT/cmdline-tools/bin" ]; then
+              mkdir -p "$SDK_ROOT/cmdline-tools/latest"
+              mv "$SDK_ROOT/cmdline-tools/bin" "$SDK_ROOT/cmdline-tools/lib" "$SDK_ROOT/cmdline-tools/NOTICE.txt" "$SDK_ROOT/cmdline-tools/source.properties" "$SDK_ROOT/cmdline-tools/latest/" 2>/dev/null || true
+            fi
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "SDK_ROOT=$SDK_ROOT"
+
+          # Locate sdkmanager
+          SM=""
+          for c in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/16.0/bin/sdkmanager" \
+            /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager \
+            /usr/local/lib/android/sdk/cmdline-tools/16.0/bin/sdkmanager
+          do
+            if [ -x "$c" ]; then SM="$c"; break; fi
+          done
+          if [ -z "$SM" ]; then
+            echo "::error::sdkmanager not found"
+            find /usr/local/lib/android -name sdkmanager 2>/dev/null | head || true
+            exit 1
+          fi
+          echo "sdkmanager=$SM"
+          yes | "$SM" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          # Never install the obsolete package named "tools"
+          "$SM" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+      - name: local.properties
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="${{ steps.project.outputs.root }}"
+          echo "Using project root: $ROOT"
+          test -d "$ROOT"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
+            for c in "$HOME/android-sdk" /usr/local/lib/android/sdk; do
+              [ -d "$c" ] && SDK="$c" && break
+            done
+          fi
+          echo "sdk.dir=$SDK" > "$ROOT/local.properties"
+          cat "$ROOT/local.properties"
+          ls -la "$ROOT" | head -40
 
       - name: Gradle cache
         uses: actions/cache@v4
@@ -145,16 +193,6 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('**/gradle-wrapper.properties', '**/build.gradle.kts', '**/build.gradle') }}
           restore-keys: |
             gradle-${{ runner.os }}-
-
-      - name: local.properties
-        shell: bash
-        run: |
-          set -euo pipefail
-          ROOT="${{ steps.project.outputs.root }}"
-          echo "Using project root: $ROOT"
-          test -d "$ROOT"
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > "$ROOT/local.properties"
-          ls -la "$ROOT" | head -40
 
       - name: Assemble release (fast)
         shell: bash
@@ -174,7 +212,6 @@ jobs:
           fi
 
       - name: Collect APKs
-        id: apk
         shell: bash
         run: |
           set -euo pipefail
