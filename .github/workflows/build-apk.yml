@@ -1,0 +1,195 @@
+name: Build HorizonX APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "**.zip"
+      - "app/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle/**"
+      - ".github/workflows/build-apk.yml"
+  pull_request:
+    paths:
+      - "app/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # If the repo root is only a zip (or contains zips), expand and dig until
+      # we find the Android project (settings.gradle / settings.gradle.kts).
+      - name: Expand any .zip and locate project root
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$GITHUB_WORKSPACE"
+          dig_for_project() {
+            local dir="$1"
+            local depth="${2:-0}"
+            if [ "$depth" -gt 6 ]; then
+              return 1
+            fi
+            if [ -f "$dir/settings.gradle.kts" ] || [ -f "$dir/settings.gradle" ]; then
+              if [ -f "$dir/app/build.gradle.kts" ] || [ -f "$dir/app/build.gradle" ] || \
+                 [ -f "$dir/build.gradle.kts" ] || [ -f "$dir/build.gradle" ]; then
+                echo "$dir"
+                return 0
+              fi
+            fi
+            # expand nested zips in this directory
+            shopt -s nullglob
+            local z
+            for z in "$dir"/*.zip "$dir"/**/*.zip; do
+              [ -f "$z" ] || continue
+              local dest="${z%.zip}_extracted"
+              mkdir -p "$dest"
+              echo "Unzipping $z -> $dest"
+              unzip -qo "$z" -d "$dest" || true
+            done
+            shopt -u nullglob
+            # recurse into subdirs
+            local sub
+            for sub in "$dir"/*/; do
+              [ -d "$sub" ] || continue
+              if found=$(dig_for_project "$sub" $((depth + 1))); then
+                echo "$found"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          ROOT="$(dig_for_project "$WORK" 0 || true)"
+          if [ -z "${ROOT:-}" ]; then
+            # one more pass: any zip at workspace root
+            shopt -s nullglob
+            for z in "$WORK"/*.zip; do
+              dest="$WORK/$(basename "${z%.zip}")_extracted"
+              mkdir -p "$dest"
+              unzip -qo "$z" -d "$dest" || true
+            done
+            shopt -u nullglob
+            ROOT="$(dig_for_project "$WORK" 0 || true)"
+          fi
+
+          if [ -z "${ROOT:-}" ]; then
+            echo "::error::Could not find Android project (settings.gradle[.kts] + app module)"
+            find "$WORK" -maxdepth 4 \( -name 'settings.gradle*' -o -name '*.zip' \) -print || true
+            exit 1
+          fi
+
+          # normalize to absolute
+          ROOT="$(cd "$ROOT" && pwd)"
+          echo "PROJECT_ROOT=$ROOT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+          # ensure gradlew is executable if present
+          if [ -f "$ROOT/gradlew" ]; then
+            chmod +x "$ROOT/gradlew"
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept licenses & install platform 34
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/gradle-wrapper.properties', '**/build.gradle.kts', '**/build.gradle') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: local.properties
+        shell: bash
+        run: |
+          ROOT="${{ steps.project.outputs.root }}"
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > "$ROOT/local.properties"
+          # Prefer existing wrapper; otherwise gradle from PATH via wrapper task later
+          ls -la "$ROOT" | head -30
+
+      - name: Assemble release (fast)
+        shell: bash
+        working-directory: ${{ steps.project.outputs.root }}
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Dorg.gradle.caching=true"
+        run: |
+          set -euo pipefail
+          if [ -x ./gradlew ]; then
+            ./gradlew assembleRelease --no-daemon --stacktrace \
+              -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8"
+          else
+            # bootstrap wrapper if missing
+            gradle wrapper --gradle-version 9.1.0
+            chmod +x ./gradlew
+            ./gradlew assembleRelease --no-daemon --stacktrace \
+              -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8"
+          fi
+
+      - name: Collect APKs
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="${{ steps.project.outputs.root }}"
+          OUT="$GITHUB_WORKSPACE/apk-out"
+          mkdir -p "$OUT"
+          mapfile -t APKS < <(find "$ROOT" -type f -path '*/build/outputs/apk/*' -name '*.apk' | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::No APK produced"
+            find "$ROOT" -type d -name outputs 2>/dev/null | head
+            exit 1
+          fi
+          for a in "${APKS[@]}"; do
+            cp -v "$a" "$OUT/"
+          done
+          PRIMARY="$(ls "$OUT"/*release*.apk 2>/dev/null | head -1 || ls "$OUT"/*.apk | head -1)"
+          echo "primary=$(basename "$PRIMARY")" >> "$GITHUB_OUTPUT"
+          echo "Found APKs:"
+          ls -lh "$OUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HorizonX-APK
+          path: apk-out/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload on tag as release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: apk-out/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
