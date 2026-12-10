@@ -31,75 +31,91 @@ jobs:
         with:
           fetch-depth: 1
 
-      # If the repo root is only a zip (or contains zips), expand and dig until
-      # we find the Android project (settings.gradle / settings.gradle.kts).
+      # Expand any .zip (handles spaces in names like "file (1).zip") and dig
+      # until settings.gradle[.kts] + app module is found.
       - name: Expand any .zip and locate project root
         id: project
         shell: bash
         run: |
           set -euo pipefail
           WORK="$GITHUB_WORKSPACE"
-          dig_for_project() {
-            local dir="$1"
-            local depth="${2:-0}"
-            if [ "$depth" -gt 6 ]; then
-              return 1
-            fi
-            if [ -f "$dir/settings.gradle.kts" ] || [ -f "$dir/settings.gradle" ]; then
-              if [ -f "$dir/app/build.gradle.kts" ] || [ -f "$dir/app/build.gradle" ] || \
-                 [ -f "$dir/build.gradle.kts" ] || [ -f "$dir/build.gradle" ]; then
-                echo "$dir"
+          OUT_DIR="$WORK/.extracted_sources"
+          mkdir -p "$OUT_DIR"
+
+          is_project_root() {
+            local d="$1"
+            { [ -f "$d/settings.gradle.kts" ] || [ -f "$d/settings.gradle" ]; } || return 1
+            { [ -f "$d/app/build.gradle.kts" ] || [ -f "$d/app/build.gradle" ] || \
+              [ -f "$d/build.gradle.kts" ] || [ -f "$d/build.gradle" ]; } || return 1
+            return 0
+          }
+
+          # Find project under a directory (no zip expand here)
+          find_project() {
+            local base="$1"
+            local found
+            found="$(find "$base" -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) 2>/dev/null | head -50 || true)"
+            while IFS= read -r sf; do
+              [ -n "$sf" ] || continue
+              local d
+              d="$(dirname "$sf")"
+              if is_project_root "$d"; then
+                printf '%s\n' "$d"
                 return 0
               fi
-            fi
-            # expand nested zips in this directory
-            shopt -s nullglob
-            local z
-            for z in "$dir"/*.zip "$dir"/**/*.zip; do
-              [ -f "$z" ] || continue
-              local dest="${z%.zip}_extracted"
-              mkdir -p "$dest"
-              echo "Unzipping $z -> $dest"
-              unzip -qo "$z" -d "$dest" || true
-            done
-            shopt -u nullglob
-            # recurse into subdirs
-            local sub
-            for sub in "$dir"/*/; do
-              [ -d "$sub" ] || continue
-              if found=$(dig_for_project "$sub" $((depth + 1))); then
-                echo "$found"
-                return 0
-              fi
-            done
+            done <<< "$found"
             return 1
           }
 
-          ROOT="$(dig_for_project "$WORK" 0 || true)"
-          if [ -z "${ROOT:-}" ]; then
-            # one more pass: any zip at workspace root
-            shopt -s nullglob
-            for z in "$WORK"/*.zip; do
-              dest="$WORK/$(basename "${z%.zip}")_extracted"
+          # Expand every zip under WORK into OUT_DIR with a safe name
+          expand_zips() {
+            local base="$1"
+            local z dest i=0
+            # -print0 / read -d '' handles spaces and (1) in filenames
+            while IFS= read -r -d '' z; do
+              i=$((i + 1))
+              dest="$OUT_DIR/zip_$i"
               mkdir -p "$dest"
+              echo "Unzipping: $z"
+              echo "       to: $dest"
               unzip -qo "$z" -d "$dest" || true
-            done
-            shopt -u nullglob
-            ROOT="$(dig_for_project "$WORK" 0 || true)"
+            done < <(find "$base" -type f -name '*.zip' -print0 2>/dev/null)
+          }
+
+          ROOT=""
+          # 1) Already a project at checkout root?
+          if is_project_root "$WORK"; then
+            ROOT="$WORK"
+          else
+            ROOT="$(find_project "$WORK" || true)"
+          fi
+
+          # 2) Expand zips and search again
+          if [ -z "${ROOT:-}" ]; then
+            expand_zips "$WORK"
+            ROOT="$(find_project "$OUT_DIR" || true)"
+          fi
+
+          # 3) Nested zips inside extracts (one more pass)
+          if [ -z "${ROOT:-}" ]; then
+            expand_zips "$OUT_DIR"
+            ROOT="$(find_project "$OUT_DIR" || true)"
           fi
 
           if [ -z "${ROOT:-}" ]; then
             echo "::error::Could not find Android project (settings.gradle[.kts] + app module)"
-            find "$WORK" -maxdepth 4 \( -name 'settings.gradle*' -o -name '*.zip' \) -print || true
+            echo "Workspace listing:"
+            find "$WORK" -maxdepth 3 \( -type d -o -name '*.zip' -o -name 'settings.gradle*' \) 2>/dev/null | head -80 || true
             exit 1
           fi
 
-          # normalize to absolute
           ROOT="$(cd "$ROOT" && pwd)"
           echo "PROJECT_ROOT=$ROOT"
-          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+          # GITHUB_OUTPUT values must be single-line; path has no newlines after cd/pwd
+          {
+            echo "root=$ROOT"
+          } >> "$GITHUB_OUTPUT"
 
-          # ensure gradlew is executable if present
           if [ -f "$ROOT/gradlew" ]; then
             chmod +x "$ROOT/gradlew"
           fi
@@ -133,10 +149,12 @@ jobs:
       - name: local.properties
         shell: bash
         run: |
+          set -euo pipefail
           ROOT="${{ steps.project.outputs.root }}"
+          echo "Using project root: $ROOT"
+          test -d "$ROOT"
           echo "sdk.dir=$ANDROID_SDK_ROOT" > "$ROOT/local.properties"
-          # Prefer existing wrapper; otherwise gradle from PATH via wrapper task later
-          ls -la "$ROOT" | head -30
+          ls -la "$ROOT" | head -40
 
       - name: Assemble release (fast)
         shell: bash
@@ -149,7 +167,6 @@ jobs:
             ./gradlew assembleRelease --no-daemon --stacktrace \
               -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8"
           else
-            # bootstrap wrapper if missing
             gradle wrapper --gradle-version 9.1.0
             chmod +x ./gradlew
             ./gradlew assembleRelease --no-daemon --stacktrace \
@@ -167,15 +184,12 @@ jobs:
           mapfile -t APKS < <(find "$ROOT" -type f -path '*/build/outputs/apk/*' -name '*.apk' | sort)
           if [ "${#APKS[@]}" -eq 0 ]; then
             echo "::error::No APK produced"
-            find "$ROOT" -type d -name outputs 2>/dev/null | head
+            find "$ROOT" -type d -name outputs 2>/dev/null | head || true
             exit 1
           fi
           for a in "${APKS[@]}"; do
             cp -v "$a" "$OUT/"
           done
-          PRIMARY="$(ls "$OUT"/*release*.apk 2>/dev/null | head -1 || ls "$OUT"/*.apk | head -1)"
-          echo "primary=$(basename "$PRIMARY")" >> "$GITHUB_OUTPUT"
-          echo "Found APKs:"
           ls -lh "$OUT"
 
       - name: Upload APK artifact
